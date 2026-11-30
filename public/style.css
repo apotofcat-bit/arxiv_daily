@@ -40,7 +40,7 @@ body{
 
 /* ---------- CRT 扫描线：只给外壳组件用 ---------- */
 .chrome{position:relative;isolation:isolate}
-.chrome::after{
+.chrome:not(.sub)::after{
   content:"";position:absolute;inset:0;pointer-events:none;z-index:6;border-radius:inherit;
   background:repeating-linear-gradient(0deg,rgba(0,0,0,.30) 0 1px,transparent 1px 3px);
   opacity:.62;
@@ -72,12 +72,16 @@ body{
 
 /* ---------- 字幕条 ---------- */
 .sub{margin:11px var(--pad) 0;border:1px solid var(--line);border-radius:3px;
-  background:linear-gradient(180deg,rgba(13,14,16,.94),rgba(9,10,12,.96));
+  /* 扫描线走背景层，把 ::after 留给右括号 */
+  background:
+    repeating-linear-gradient(0deg,rgba(0,0,0,.22) 0 1px,transparent 1px 3px),
+    linear-gradient(180deg,rgba(13,14,16,.94),rgba(9,10,12,.96));
   padding:11px 30px 12px;position:relative}
-.sub::before,.sub::after{position:absolute;top:50%;transform:translateY(-50%);
-  font-family:var(--mono);font-size:13px;color:var(--verm);opacity:.62;z-index:2}
-.sub::before{content:"［";left:9px}
-.sub::after{content:"］";right:9px}
+.sub::before,.sub::after{position:absolute;top:50%;bottom:auto;transform:translateY(-50%);
+  line-height:1;font-family:var(--mono);font-size:13px;color:var(--verm);opacity:.65;z-index:2;
+  pointer-events:none}
+.sub::before{content:"［";left:9px;right:auto}
+.sub::after{content:"］";right:9px;left:auto}
 .sub p{font-size:12.5px;line-height:1.9;color:var(--warm);text-align:center}
 .sub p b{color:#fff;font-weight:600}
 .sub .cur{display:inline-block;width:5px;height:11px;background:var(--verm-lt);vertical-align:-1px;
