@@ -10,6 +10,18 @@
 (() => {
 'use strict';
 
+// 把未捕获异常显示到界面上（WebView 里 console 不进 logcat，只能这样排查）
+window.__lastErr = '';
+window.addEventListener('error', (e) => {
+  window.__lastErr = `${e.message} @ ${(e.filename || '').split('/').pop()}:${e.lineno}`;
+  const box = document.getElementById('list');
+  if (box && !box.querySelector('.en') && box.offsetParent !== null) {
+    box.innerHTML = '<div class="empty"><div class="big">JS ERROR</div>' +
+      '<div style="font-size:11px;line-height:1.8;color:#e07a6e;word-break:break-all">' +
+      window.__lastErr.replace(/</g, '&lt;') + '</div></div>';
+  }
+});
+
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, txt) => {
   const n = document.createElement(tag);
@@ -96,6 +108,9 @@ async function getDay(date) {
   return local;
 }
 
+// 本地模式下所有资源都在 IndexedDB / 包内，没有远程前缀
+function baseOf() { return ''; }
+
 /* ---------------- 路由 ---------------- */
 function route() {
   const h = location.hash.replace(/^#\/?/, '');
@@ -166,13 +181,14 @@ function renderList() {
     list.appendChild(back);
   }
 
+  try {
   d.papers.forEach((p, i) => {
     const a = el('a', 'en');
     a.href = `#/d/${d.date}/${p.id}`;
     a.appendChild(el('div', 'no', pad2(i + 1)));
 
     const th = el('div', 'th');
-    if (p.figures.length) {
+    if ((p.figures || []).length) {
       const img = new Image();
       img.alt = ''; img.loading = 'lazy';
       img.onerror = () => { th.innerHTML = ''; th.appendChild(el('span', 'nofig', 'NO FIG')); };
@@ -194,6 +210,11 @@ function renderList() {
     a.appendChild(th); a.appendChild(tx);
     list.appendChild(a);
   });
+  } catch (e) {
+    list.innerHTML = '<div class="empty"><div class="big">RENDER ERROR</div>' +
+      '<div style="font-size:11px;line-height:1.8;color:#e07a6e;word-break:break-all">' +
+      String(e && e.message || e).replace(/</g, '&lt;') + '</div></div>';
+  }
 }
 
 /* ---------------- 详情 ---------------- */
@@ -248,7 +269,7 @@ async function showDetail(date, id) {
   }
 
   const th = $('dThumbs'); th.innerHTML = '';
-  p.figures.slice(1).forEach((f, i) => {
+  (p.figures || []).slice(1).forEach((f, i) => {
     const img = new Image(); img.alt = ''; img.loading = 'lazy';
     img.src = baseOf(p) + f.file; img.title = f.caption || '';
     img.onclick = () => openViewer(p, i + 1);
@@ -701,7 +722,7 @@ function closeViewer() {
 }
 
 function renderViewer() {
-  const figs = V.paper.figures;
+  const figs = V.paper.figures || [];
   const f = figs[V.i];
   const img = $('vImg');
   img.style.opacity = '0';
@@ -727,7 +748,7 @@ function renderViewer() {
 }
 
 function preloadNeighbours() {
-  const figs = V.paper.figures;
+  const figs = V.paper.figures || [];
   [V.i - 1, V.i + 1].forEach(k => {
     if (figs[k]) { const im = new Image(); im.src = baseOf(V.paper) + figs[k].file; }
   });

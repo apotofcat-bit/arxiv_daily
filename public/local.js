@@ -43,7 +43,11 @@ async function idbPut(store, val, key) {
   const d = await db();
   return new Promise((res, rej) => {
     const st = d.transaction(store, 'readwrite').objectStore(store);
-    const q = key === undefined ? st.put(val) : st.put(val, key);
+    // days 用 keyPath:'date'（内联主键），此时不能传 key，否则抛
+    // "The object store uses in-line keys and the key parameter was provided"
+    const q = (st.keyPath !== null && st.keyPath !== undefined)
+      ? st.put(val)
+      : st.put(val, key);
     q.onsuccess = () => res(true);
     q.onerror = () => rej(q.error);
   });
@@ -113,6 +117,14 @@ function nativeReq(method, url, { headers, body } = {}) {
   });
 }
 
+
+function b64ToText(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
 function b64ToBlob(b64, mime) {
   const bin = atob(b64);
   const len = bin.length;
@@ -124,10 +136,7 @@ function b64ToBlob(b64, mime) {
 async function getText(url, headers) {
   const r = await nativeReq('GET', url, { headers });
   if (!r.ok) throw new Error('HTTP ' + (r.status || '?') + ' ' + url);
-  const bin = atob(r.base64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder('utf-8').decode(bytes);
+  return b64ToText(r.base64);
 }
 
 async function getBlob(url) {
@@ -142,6 +151,31 @@ function ntok(s) {
   if (!s) return 0;
   const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
   return Math.round(cjk + (s.length - cjk) / 4);
+}
+
+
+/* ---------------- LaTeX 清洗 ---------------- */
+const TEX_MAP = {
+  '\\mu':'μ','\\lambda':'λ','\\Lambda':'Λ','\\nu':'ν','\\sigma':'σ','\\alpha':'α',
+  '\\beta':'β','\\gamma':'γ','\\delta':'δ','\\epsilon':'ε','\\eta':'η','\\theta':'θ',
+  '\\kappa':'κ','\\pi':'π','\\rho':'ρ','\\tau':'τ','\\phi':'φ','\\chi':'χ','\\psi':'ψ',
+  '\\omega':'ω','\\odot':'⊙','\\pm':'±','\\simeq':'≈','\\sim':'~','\\approx':'≈',
+  '\\lesssim':'≲','\\gtrsim':'≳','\\times':'×','\\log':'log','\\%':'%','\\,':' ',
+  '\\;':' ','\\!':'','\\ ':' ','\\AA':'Å','\\sun':'☉','\\prime':"'",'\\circ':'°',
+};
+function deTex(t) {
+  if (!t) return '';
+  let s = String(t).replace(/\$/g, '');
+  s = s.replace(/\\mathrm\{([^{}]*)\}/g, '$1')
+       .replace(/\\text\{([^{}]*)\}/g, '$1')
+       .replace(/\\mathit\{([^{}]*)\}/g, '$1')
+       .replace(/\\rm\b/g, '')
+       .replace(/\\it\b/g, '');
+  for (const k in TEX_MAP) s = s.split(k).join(TEX_MAP[k]);
+  s = s.replace(/\{([^{}]*)\}/g, '$1');   // 去掉残留花括号
+  s = s.replace(/\\[a-zA-Z]+/g, ' ');     // 未识别的命令直接丢
+  s = s.replace(/\\/g, ' ');
+  return s.replace(/\s+/g, ' ').trim();
 }
 
 /* ---------------- RSS ---------------- */
@@ -164,7 +198,7 @@ async function fetchFeed(cat) {
     const abs = raw.replace(/^[\s\S]*?Abstract:\s*/, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     return {
       id,
-      title: (it.querySelector('title')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      title: deTex((it.querySelector('title')?.textContent || '').replace(/\s+/g, ' ').trim()),
       abstract: abs,
       cat,
     };
@@ -195,7 +229,7 @@ async function chat(messages, { json = true, maxTokens = 2000, temp = 0.3 } = {}
     try { msg += ' ' + atob(r.base64).slice(0, 200); } catch (e) {}
     throw new Error(msg);
   }
-  const data = JSON.parse(atob(r.base64));
+  const data = JSON.parse(b64ToText(r.base64));
   const text = data.choices?.[0]?.message?.content || '';
   const u = data.usage || {};
   return {
@@ -217,6 +251,30 @@ function parseJsonLoose(t) {
   throw new Error('模型返回的不是 JSON');
 }
 
+
+/* 要求模型输出 JSON，解析失败时强制重试一次 */
+async function chatJson(messages, opts = {}) {
+  const first = await chat(messages, opts);
+  try {
+    return { value: parseJsonLoose(first.text), usage: first.usage };
+  } catch (e) {
+    const retry = await chat(
+      [...messages,
+        { role: 'assistant', content: first.text },
+        { role: 'user', content: '这不是合法 JSON。请只输出一个合法 JSON 对象，不要任何解释、不要 markdown 代码块。' }],
+      { ...opts, temp: 0.1 }
+    );
+    const value = parseJsonLoose(retry.text);
+    return {
+      value,
+      usage: {
+        input: first.usage.input + retry.usage.input,
+        output: first.usage.output + retry.usage.output,
+      },
+    };
+  }
+}
+
 /* ---------------- 排序 ---------------- */
 async function rank(pool, n) {
   const brief = pool.map((p, i) => `[${i}] ${p.title}\n${(p.abstract || '').slice(0, 320)}`).join('\n\n');
@@ -235,12 +293,12 @@ ${brief}
 请返回 JSON：{"picks":[{"i":索引数字,"why":"一句话理由，中文，不超过 20 字"}]}
 按相关度从高到低，最多 ${n} 篇。`;
 
-  const { text, usage } = await chat(
+  const { value, usage } = await chatJson(
     [{ role: 'system', content: sys }, { role: 'user', content: user }],
-    { maxTokens: 800, temp: 0.2 }
+    { maxTokens: 900, temp: 0.2 }
   );
-  const obj = parseJsonLoose(text);
-  const picks = (obj.picks || []).filter(x => Number.isInteger(x.i) && pool[x.i]);
+  const picks = (value.picks || []).filter(x => Number.isInteger(x.i) && pool[x.i]);
+  if (!picks.length) throw new Error('模型没有选出任何论文');
   return { picks: picks.slice(0, n), usage };
 }
 
@@ -343,11 +401,11 @@ arXiv: ${item.id}
 全文（已去除参考文献）：
 
 ${body}`;
-  const { text, usage } = await chat(
+  const { value, usage } = await chatJson(
     [{ role: 'system', content: CARD_SYSTEM }, { role: 'user', content: user }],
-    { maxTokens: 2000, temp: 0.3 }
+    { maxTokens: 3500, temp: 0.3 }
   );
-  return { card: parseJsonLoose(text), usage };
+  return { card: value, usage };
 }
 
 /* ---------------- 主流程 ---------------- */
@@ -382,13 +440,16 @@ async function runDaily(onProgress) {
 
   const usage = { input: uRank.input, output: uRank.output };
   const papers = [];
+  const fails = [];
   for (let k = 0; k < picks.length; k++) {
     const it = pool[picks[k].i];
     if (!it) continue;
     const pct = 20 + Math.round((k / picks.length) * 70);
     report('body', `[${k + 1}/${picks.length}] 读取正文 ${it.id}`, pct);
-    const got = await fetchBody(it.id);
-    if (!got) continue;
+    let got = null;
+    try { got = await fetchBody(it.id); }
+    catch (e) { fails.push(`${it.id} 正文: ${e.message}`); continue; }
+    if (!got) { fails.push(`${it.id} 正文: 没有 HTML 版`); continue; }
 
     report('fig', `[${k + 1}/${picks.length}] 下载插图`, pct + 4);
     const figures = await grabFigures(it.id, got.figs);
@@ -398,7 +459,7 @@ async function runDaily(onProgress) {
     try {
       res = await makeCard(it, got.body);
     } catch (e) {
-      console.warn('卡片失败', it.id, e);
+      fails.push(`${it.id} 卡片: ${e.message}`);
       continue;
     }
     usage.input += res.usage.input;
@@ -421,7 +482,10 @@ async function runDaily(onProgress) {
     });
   }
 
-  if (!papers.length) throw new Error('全部论文处理失败');
+  if (!papers.length) {
+    const detail = fails.slice(0, 3).join(' ／ ') || '未知原因';
+    throw new Error('全部处理失败 — ' + detail);
+  }
 
   usage.total = usage.input + usage.output;
   const day = {
@@ -435,8 +499,9 @@ async function runDaily(onProgress) {
     usage,
     model: CFG.model,
   };
-  await idbPut('days', day, date);
-  report('done', `完成：${papers.length} 篇 · ${usage.total} tokens`, 100);
+  await idbPut('days', day);
+  const warn = fails.length ? `（${fails.length} 篇失败）` : '';
+  report('done', `完成：${papers.length} 篇 · ${usage.total} tokens${warn}`, 100);
   await prune();
   return day;
 }
@@ -471,7 +536,7 @@ async function prune() {
       p.figures = [];       // 界面上会显示 NO FIGURE
     }
     day.figsPurged = true;
-    await idbPut('days', day, d);
+    await idbPut('days', day);
   }
   if (drop.length || purged) {
     console.info(`[prune] 删除 ${drop.length} 天，清理 ${purged} 张过期插图`);
