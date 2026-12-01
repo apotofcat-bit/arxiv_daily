@@ -180,7 +180,8 @@ function deTex(t) {
 
 /* ---------------- RSS ---------------- */
 async function fetchFeed(cat) {
-  const url = `https://rss.arxiv.org/rss/${cat}`;
+  // 加时间戳：手机上的代理（v2ray 等）或运营商缓存可能返回旧 feed
+  const url = `https://rss.arxiv.org/rss/${cat}?t=${Date.now()}`;
   const xml = await getText(url);
   const doc = new DOMParser().parseFromString(xml, 'text/xml');
   const ch = doc.querySelector('channel');
@@ -273,6 +274,25 @@ async function chatJson(messages, opts = {}) {
       },
     };
   }
+}
+
+
+/* ---------------- 公式占位符 ---------------- */
+// 把 $...$ / $$...$$ 换成 ⟦1⟧ ⟦2⟧，翻译完再原样换回来。
+// 靠提示词让模型「保留 LaTeX」是不可靠的，这样是机械保证。
+function maskFormulas(text) {
+  const formulas = [];
+  const masked = String(text || '').replace(/\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/g, (m) => {
+    formulas.push(m);
+    return `[[F${formulas.length}]]`;
+  });
+  return { masked, formulas };
+}
+function restoreFormulas(text, formulas) {
+  return String(text || '').replace(/\[\[\s*F?(\d+)\s*\]\]/gi, (_, k) => {
+    const f = formulas[Number(k) - 1];
+    return f === undefined ? '' : f;
+  });
 }
 
 /* ---------------- 排序 ---------------- */
@@ -368,6 +388,42 @@ async function grabFigures(id, srcs, limit = 3) {
   return out;
 }
 
+
+/* 摘要译文：用占位符来回替换，保证公式一个字符都不变 */
+async function translateAbstract(item) {
+  const raw = item.abstract || '';
+  if (!raw) return { text: '', usage: { input: 0, output: 0 } };
+
+  const { masked, formulas } = maskFormulas(raw);
+  const sys = '你是学术翻译。把用户给的英文摘要翻成中文，要求：\n' +
+    '1. 术语保留英文，例如 星族 (stellar population)。\n' +
+    '2. 文中的 [[F1]] [[F2]] 这类占位符代表公式，必须**逐字原样保留**（方括号也要留着），' +
+    '放在对应位置；不要翻译、不要改写、不要删除、不要改编号。\n' +
+    '3. 只输出中文译文本身，不要任何解释或前后缀。';
+  let out = await chat(
+    [{ role: 'system', content: sys }, { role: 'user', content: masked }],
+    { json: false, maxTokens: 1200, temp: 0.2 }
+  );
+  let text = restoreFormulas(out.text.trim(), formulas);
+  let usage = { ...out.usage };
+
+  const kept = formulas.length ? formulas.filter(f => text.includes(f)).length : formulas.length;
+  if (formulas.length && kept < Math.ceil(formulas.length * 0.8)) {
+    // 占位符被吃掉了，重试一次，明确要求逐字保留
+    const retry = await chat(
+      [{ role: 'system', content: sys },
+       { role: 'user', content: masked },
+       { role: 'assistant', content: out.text },
+       { role: 'user', content: '你漏掉了公式占位符。请重新翻译，[[F1]] [[F2]] 这样的标记必须一个不少地原样保留在原位。' }],
+      { json: false, maxTokens: 1200, temp: 0.1 }
+    );
+    text = restoreFormulas(retry.text.trim(), formulas);
+    usage.input += retry.usage.input;
+    usage.output += retry.usage.output;
+  }
+  return { text, usage };
+}
+
 /* ---------------- 卡片 ---------------- */
 const CARD_SYSTEM = `你是一个严谨的科研助理，为一个忙碌的研究者写每日论文卡片。
 读者方向见下方 user 消息开头。
@@ -377,6 +433,7 @@ const CARD_SYSTEM = `你是一个严谨的科研助理，为一个忙碌的研�
 2. 事实与判断分开：abstract_zh / background / summary 是事实；comment / verdict 是你的判断。
 3. 论文没讲清楚的地方，写「不确定」，不要猜。
 4. 中文写作，术语保留英文，例如 星族 (stellar population)。
+4b. abstract_zh 字段留空字符串，摘要译文由另一个步骤单独生成。
 5. 语气克制、学术、有一点温度。不用感叹号，不用「必读」「炸裂」这类词。
 6. comment 必须指出这篇的弱点，不能全是好话。
 
@@ -384,7 +441,7 @@ const CARD_SYSTEM = `你是一个严谨的科研助理，为一个忙碌的研�
 {
   "title_zh": "中文标题，不超过 30 字",
   "verdict": "一句话结论，不超过 40 字，不复述摘要",
-  "abstract_zh": "摘要直译，200-340 字",
+  "abstract_zh": "", 
   "background": "研究背景：这篇在填哪个坑？150-260 字",
   "summary": ["做了什么，≤60字", "方法，≤60字", "结论，≤70字"],
   "comment": "判断：卖点是否成立、实验够不够、和哪篇是一挂、值不值得读。130-220 字",
@@ -417,22 +474,35 @@ async function runDaily(onProgress) {
   report('feed', '抓取 arXiv 公告…', 4);
 
   let items = [], pubDates = [];
+  const feedErrs = [];
   for (const c of cats) {
     try {
       const { items: got, pub } = await fetchFeed(c);
       items = items.concat(got);
       if (pub) pubDates.push(pub);
+      if (!got.length) feedErrs.push(`${c}: 返回 0 条`);
     } catch (e) {
-      console.warn('feed 失败', c, e);
+      feedErrs.push(`${c}: ${e.message}`);
     }
   }
   const seen = new Set();
   items = items.filter(x => (seen.has(x.id) ? false : (seen.add(x.id), true)));
-  if (!items.length) throw new Error('没抓到任何论文，检查网络或分类');
+  if (!items.length) {
+    const onlyEmpty = feedErrs.length > 0 && feedErrs.every(x => x.includes('返回 0 条'));
+    throw new Error(onlyEmpty
+      ? 'arXiv 今天没有新公告（周末或美国假日）'
+      : '抓取失败 — ' + (feedErrs.slice(0, 2).join(' ／ ') || '未知错误'));
+  }
 
   const date = pubDates.sort().pop() || new Date().toISOString().slice(0, 10);
   const exists = await idbGet('days', date);
-  if (exists) return { skipped: true, date, reason: '这一天已经生成过' };
+  if (exists) {
+    const n = (items || []).length;
+    return {
+      skipped: true, date,
+      reason: `arXiv 还没有新一批公告（最近一批 ${date}，共 ${n} 篇，已生成过）`,
+    };
+  }
 
   report('rank', `共 ${items.length} 篇，正在筛选…`, 12);
   const pool = items.slice(0, 60);
@@ -465,13 +535,22 @@ async function runDaily(onProgress) {
     usage.input += res.usage.input;
     usage.output += res.usage.output;
     const c = res.card;
+    let absZh = '';
+    try {
+      const tr = await translateAbstract(it);
+      absZh = tr.text;
+      usage.input += tr.usage.input;
+      usage.output += tr.usage.output;
+    } catch (e) {
+      absZh = c.abstract_zh || '';
+    }
     papers.push({
       id: it.id,
       title_en: it.title,
       title_zh: c.title_zh || it.title,
       abstract_en: it.abstract,
       verdict: c.verdict || '',
-      abstract_zh: c.abstract_zh || '',
+      abstract_zh: absZh || c.abstract_zh || '',
       background: c.background || '',
       summary: c.summary || [],
       comment: c.comment || '',
