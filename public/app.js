@@ -507,6 +507,26 @@ function bindIO() {
 
 
 
+
+/* ---------------- 诊断导出 ---------------- */
+function diagText() {
+  try { return window.LocalEngine ? LocalEngine.diagnostics() : 'LocalEngine 不可用'; }
+  catch (e) { return '生成诊断失败: ' + e.message; }
+}
+
+async function copyDiag() {
+  const t = diagText();
+  const box = $('diagBox');
+  if (box) { box.hidden = false; box.value = t; }
+  try {
+    await navigator.clipboard.writeText(t);
+    return '已复制到剪贴板';
+  } catch (e) {
+    if (box) box.select();
+    return '剪贴板不可用，已显示在文本框里，长按复制';
+  }
+}
+
 /* ---------------- 设置 ---------------- */
 const CATS = ['astro-ph.GA','astro-ph.CO','astro-ph.HE','astro-ph.SR','cs.CL','cs.CV','cs.LG','stat.ML'];
 
@@ -598,7 +618,13 @@ function bindSettings() {
     state.dayCache = {};
   };
   $('btnTest').onclick = () => { $('btnSelfTest').click(); };
+  $('btnDiag').onclick = async () => {
+    $('cfgStatus').textContent = await copyDiag();
+  };
   $('btnSelfTest').onclick = () => runSelfTest();
+  $('genDiag').onclick = async () => {
+    $('genDiag').textContent = await copyDiag();
+  };
   $('btnGen').onclick = () => startGenerate();
   $('btnClear').onclick = async () => {
     if (!confirm('会删掉本机生成的所有日报和图片，确定？')) return;
@@ -617,6 +643,8 @@ async function startGenerate() {
 
   const ov = $('genOverlay'); ov.hidden = false;
   $('genClose').disabled = true;
+  $('genDiag').hidden = true;
+  $('genDiag').textContent = '复制诊断信息';
   $('genFill').style.width = '0%';
   $('genPct').textContent = '0%';
   $('genMsg').textContent = '准备中…';
@@ -628,7 +656,7 @@ async function startGenerate() {
       $('genPct').textContent = pct + '%';
     });
     if (res && res.skipped) {
-      $('genMsg').textContent = res.reason + '（' + res.date + '）';
+      $('genMsg').textContent = res.reason;
     } else if (res) {
       $('genMsg').textContent = `完成：${res.papers.length} 篇 · ${res.usage.total} tokens`;
       state.dayCache = {};
@@ -643,6 +671,7 @@ async function startGenerate() {
     $('genMsg').textContent = '失败：' + e.message;
     $('genClose').disabled = false;
     $('genClose').textContent = '关闭';
+    $('genDiag').hidden = false;
   }
 }
 

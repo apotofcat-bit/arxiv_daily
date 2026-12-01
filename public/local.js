@@ -69,6 +69,41 @@ async function idbKeys(store) {
   });
 }
 
+
+/* ---------------- 诊断日志 ---------------- */
+// 环形缓冲，只保留最近 200 条；导出成纯文本，方便在手机上复制发人。
+const DBG = [];
+function dbg(kind, msg, extra) {
+  const e = { t: new Date().toISOString().slice(11, 23), kind, msg };
+  if (extra) Object.assign(e, extra);
+  DBG.push(e);
+  if (DBG.length > 200) DBG.shift();
+  try { console.log('[dbg]', kind, msg, extra || ''); } catch (e2) {}
+}
+
+function diagnostics() {
+  const c = CFG || {};
+  const L = [];
+  L.push('AMADEUS 诊断报告');
+  L.push('version  : ' + (window.APP_VER || '?') + '  (' + (window.APP_BUILD || '?') + ')');
+  L.push('time     : ' + new Date().toString());
+  L.push('tz       : ' + (Intl.DateTimeFormat().resolvedOptions().timeZone || '?'));
+  L.push('ua       : ' + (navigator.userAgent || '').slice(0, 120));
+  L.push('bridge   : ' + (window.Native ? 'yes' : 'no'));
+  L.push('cfg      : cats=' + (c.categories || []).join(',') +
+         ' topN=' + (c.topN || '?') + ' model=' + (c.model || '?') +
+         ' base=' + (c.baseUrl || '?') + ' keep=' + (c.keepDays || '?') +
+         '/' + (c.figPurgeDays || '?'));
+  L.push('apikey   : ' + (c.apiKey ? 'set(len=' + c.apiKey.length + ')' : 'MISSING'));
+  L.push('--- events (最近 ' + DBG.length + ' 条) ---');
+  for (const e of DBG) {
+    const { t, kind, msg, ...rest } = e;
+    const kv = Object.keys(rest).map(k => k + '=' + rest[k]).join(' ');
+    L.push(`[${t}] ${kind} ${msg}${kv ? '  ' + kv : ''}`);
+  }
+  return L.join('\n');
+}
+
 /* ---------------- 设置 ---------------- */
 const DEFAULT_CFG = {
   apiKey: '',
@@ -134,8 +169,19 @@ function b64ToBlob(b64, mime) {
 }
 
 async function getText(url, headers) {
-  const r = await nativeReq('GET', url, { headers });
-  if (!r.ok) throw new Error('HTTP ' + (r.status || '?') + ' ' + url);
+  const t0 = Date.now();
+  let r;
+  try {
+    r = await nativeReq('GET', url, { headers });
+  } catch (e) {
+    dbg('http', 'fail', { url: url.slice(0, 90), err: e.message, ms: Date.now() - t0 });
+    throw e;
+  }
+  if (!r.ok) {
+    dbg('http', 'status', { url: url.slice(0, 90), status: r.status, ms: Date.now() - t0 });
+    throw new Error('HTTP ' + (r.status || '?') + ' ' + url);
+  }
+  dbg('http', 'ok', { url: url.slice(0, 90), status: r.status, bytes: Math.round(atob(r.base64).length), ms: Date.now() - t0 });
   return b64ToText(r.base64);
 }
 
@@ -180,6 +226,8 @@ function deTex(t) {
 
 /* ---------------- RSS ---------------- */
 async function fetchFeed(cat) {
+  const t0 = Date.now();
+  const tag = { cat };
   // 加时间戳：手机上的代理（v2ray 等）或运营商缓存可能返回旧 feed
   const url = `https://rss.arxiv.org/rss/${cat}?t=${Date.now()}`;
   const xml = await getText(url);
@@ -192,6 +240,7 @@ async function fetchFeed(cat) {
     const mo = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ').indexOf(m[2]) + 1;
     pub = `${m[3]}-${String(mo).padStart(2, '0')}-${String(m[1]).padStart(2, '0')}`;
   }
+  const rawLen = xml.length;
   const items = [...doc.querySelectorAll('item')].map(it => {
     const link = (it.querySelector('link')?.textContent || '').trim();
     const id = link.split('/').pop();
@@ -204,6 +253,7 @@ async function fetchFeed(cat) {
       cat,
     };
   }).filter(x => x.id && x.title);
+  dbg('feed', 'ok', { cat, bytes: rawLen, ms: Date.now() - t0, pubDate: pub || '-', items: items.length });
   return { items, pub };
 }
 
@@ -218,6 +268,7 @@ async function chat(messages, { json = true, maxTokens = 2000, temp = 0.3 } = {}
   };
   if (json) body.response_format = { type: 'json_object' };
 
+  const t0 = Date.now();
   const r = await nativeReq('POST', CFG.baseUrl.replace(/\/$/, '') + '/chat/completions', {
     headers: {
       'Content-Type': 'application/json',
@@ -233,6 +284,7 @@ async function chat(messages, { json = true, maxTokens = 2000, temp = 0.3 } = {}
   const data = JSON.parse(b64ToText(r.base64));
   const text = data.choices?.[0]?.message?.content || '';
   const u = data.usage || {};
+  dbg('llm', 'ok', { model: CFG.model, in: u.prompt_tokens || 0, out: u.completion_tokens || 0, ms: Date.now() - t0 });
   return {
     text,
     usage: {
@@ -487,6 +539,7 @@ async function runDaily(onProgress) {
   }
   const seen = new Set();
   items = items.filter(x => (seen.has(x.id) ? false : (seen.add(x.id), true)));
+  dbg('run', 'fetched', { cats: cats.join('+'), total: items.length, pubDates: pubDates.join('|') });
   if (!items.length) {
     const onlyEmpty = feedErrs.length > 0 && feedErrs.every(x => x.includes('返回 0 条'));
     throw new Error(onlyEmpty
@@ -498,6 +551,7 @@ async function runDaily(onProgress) {
   const exists = await idbGet('days', date);
   if (exists) {
     const n = (items || []).length;
+    dbg('run', 'skip-exists', { date, items: n });
     return {
       skipped: true, date,
       reason: `arXiv 还没有新一批公告（最近一批 ${date}，共 ${n} 篇，已生成过）`,
@@ -519,7 +573,8 @@ async function runDaily(onProgress) {
     let got = null;
     try { got = await fetchBody(it.id); }
     catch (e) { fails.push(`${it.id} 正文: ${e.message}`); continue; }
-    if (!got) { fails.push(`${it.id} 正文: 没有 HTML 版`); continue; }
+    if (!got) { dbg('body', 'no-html', { id: it.id }); fails.push(`${it.id} 正文: 没有 HTML 版`); continue; }
+    dbg('body', 'ok', { id: it.id, chars: got.body.length, figs: got.figs.length });
 
     report('fig', `[${k + 1}/${picks.length}] 下载插图`, pct + 4);
     const figures = await grabFigures(it.id, got.figs);
@@ -529,6 +584,7 @@ async function runDaily(onProgress) {
     try {
       res = await makeCard(it, got.body);
     } catch (e) {
+      dbg('card', 'fail', { id: it.id, err: e.message.slice(0, 100) });
       fails.push(`${it.id} 卡片: ${e.message}`);
       continue;
     }
@@ -653,6 +709,7 @@ async function clearAll() {
 }
 
 window.LocalEngine = {
+  diagnostics, dbg,
   loadCfg, saveCfg, hasKey, getCfg: () => CFG,
   req: nativeReq,
   runDaily, listDays, getDay, figureURL, usageStats, clearAll,

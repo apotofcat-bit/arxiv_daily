@@ -257,6 +257,8 @@
       <div class="sec2">本地数据</div>
       <p class="x" id="cfgDataInfo" style="font-size:11.5px"></p>
       <div class="form">
+        <button class="btn ghost" id="btnDiag">导出诊断信息</button>
+        <textarea id="diagBox" class="iobox" rows="8" hidden readonly></textarea>
         <button class="btn ghost" id="btnSelfTest">运行自检</button>
         <div class="selftest" id="selfTestOut" hidden></div>
         <button class="btn" id="btnGen">立即生成今天的日报</button>
@@ -277,6 +279,7 @@
       <div class="gmsg" id="genMsg">准备中…</div>
       <div class="gtrack"><div class="gfill" id="genFill"></div></div>
       <div class="gpct" id="genPct">0%</div>
+      <button class="btn ghost" id="genDiag" hidden>复制诊断信息</button>
       <button class="btn ghost" id="genClose" disabled>关闭</button>
     </div>
   </div>
@@ -286,6 +289,7 @@
 <script src="vendor/live2dcubismcore.min.js"></script>
 <script src="vendor/pixi.min.js"></script>
 <script src="vendor/cubism4.min.js"></script>
+<script src="version.js"></script>
 <script src="local.js"></script>
 <script src="app.js"></script>
 </body>
